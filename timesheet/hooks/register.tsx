@@ -139,6 +139,28 @@ async function names($: EngineInterface): Promise<Names> {
 const parentOf = (path: string) => path.replace(/[\\/]+$/, '').replace(/[\\/][^\\/]*$/, '')
 const isUnder = (path: string, folder: string) => path === folder || path.startsWith(`${folder}/`)
 
+// A project id for the repos of one GitHub owner that a cloud session worked across.
+const OWNER = 'owner:'
+
+/**
+ * A cloud session (a project thread, say) starts in a folder that holds its
+ * repos, `/home/user`, and moves into them as it works. A block in such a
+ * folder counts toward the repos the same session worked in below it: that
+ * repo when there is one, else their owner's row when they share one owner.
+ * Otherwise it stays with its folder.
+ */
+function settle(segments: Segment[]): Segment[] {
+  const inRepos = segments.filter(s => s.remote)
+  return segments.map(s => {
+    if (s.remote) return s
+    const below = inRepos.filter(r => r.root !== s.root && isUnder(r.root, s.root))
+    const remotes = [...new Set(below.map(r => r.remote!))]
+    if (remotes.length === 1) return { ...s, root: below[0]!.root, remote: remotes[0] }
+    const owners = [...new Set(remotes.map(r => r.split('/')[0]))]
+    return owners.length === 1 ? { ...s, root: `${OWNER}${owners[0]}` } : s
+  })
+}
+
 /**
  * The project a repo or folder belongs to: the most specific named folder at
  * or above it, by its name, so every folder given one name is one project;
@@ -153,13 +175,14 @@ function projectOf(root: string, nameMap: Names): { id: string; name: string | n
 
 /** Labels for the projects in one report: an unnamed folder sharing a label gets its parent's. */
 function labelsOf(ids: string[]) {
-  const plain = (id: string) => (id.startsWith('name:') ? id.slice(5) : basename(id))
+  const plain = (id: string) =>
+    id.startsWith('name:') ? id.slice(5) : id.startsWith(OWNER) ? `${id.slice(OWNER.length)} repos (cloud)` : basename(id)
   const counts = new Map<string, number>()
   for (const id of ids) counts.set(plain(id), (counts.get(plain(id)) ?? 0) + 1)
   return new Map(
     ids.map(id => {
       const label = plain(id)
-      const isClash = !id.startsWith('name:') && (counts.get(label) ?? 0) > 1
+      const isClash = !id.startsWith('name:') && !id.startsWith(OWNER) && (counts.get(label) ?? 0) > 1
       return [id, isClash ? `${label} (${basename(parentOf(id))})` : label]
     }),
   )
@@ -195,7 +218,7 @@ async function doBeat($: EngineInterface, isForced: boolean, note?: string) {
 
 /** Every block from every session that may reach past `since`, this session's as held. */
 async function segmentsSince($: EngineInterface, since: number): Promise<Segment[]> {
-  const own: Segment[] = log ? [...log.segments] : []
+  const own: Segment[] = log ? settle(log.segments) : []
   const local = new Set(log ? [log.sessionId] : [])
   const dir = dataDir()
   const placesFile = `${dir}/remote/places.json`
@@ -212,7 +235,7 @@ async function segmentsSince($: EngineInterface, since: number): Promise<Segment
       if (f.mtimeMs < since && stored) continue
       const other = parseLog(await $.fs.read(`${dir}/${f.name}`).catch(() => ''))
       if (!other) continue
-      if (f.mtimeMs >= since) own.push(...other.segments)
+      if (f.mtimeMs >= since) own.push(...settle(other.segments))
       else for (const s of other.segments) if (s.remote) places.set(s.remote, s.root)
     }
   }
@@ -223,15 +246,24 @@ async function segmentsSince($: EngineInterface, since: number): Promise<Segment
   if (known !== JSON.stringify(stored)) await $.fs.write(placesFile, known).catch(() => undefined)
   const away = [...pulled]
     .filter(([id]) => !local.has(id))
-    .flatMap(([, p]) => p.log.segments)
+    .flatMap(([, p]) => settle(p.log.segments))
     .filter(s => s.end >= since)
     .map(s => ({ ...s, root: (s.remote && places.get(s.remote)) || s.root }))
   return [...own, ...away]
 }
 
-/** A prompt as a note: one line, cut short; none for a slash command. */
+const XML: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+const unescapeXml = (text: string) =>
+  text.replace(/&(#\d+|amp|lt|gt|quot|apos);/g, (_, e: string) => (e[0] === '#' ? String.fromCodePoint(Number(e.slice(1))) : XML[e]!))
+
+/**
+ * A prompt as a note: one line, cut short; none for a slash command. A project
+ * thread's prompt arrives wrapped in markup: the note is the person's message
+ * inside it, and markup with no message of theirs (a task notice) is none.
+ */
 function noteOf(text: string) {
-  const line = text.replace(/\s+/g, ' ').trim()
+  const said = /^\s*</.test(text) ? text.match(/<message\b[^>]*\btrigger="true"[^>]*>([\s\S]*?)<\/message>/)?.[1] : text
+  const line = unescapeXml(said ?? '').replace(/\s+/g, ' ').trim()
   if (!line || line.startsWith('/')) return undefined
   return line.length > NOTE_CHARS ? `${line.slice(0, NOTE_CHARS - 1)}…` : line
 }
