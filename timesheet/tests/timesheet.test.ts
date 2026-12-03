@@ -455,6 +455,69 @@ test('a cloud session finds this machine\'s folder from work before the range, a
   expect(csvOf()).toMatch(/,acme-site,\/work\/acme-site,20\.0,/)
 })
 
+test('a cloud thread\'s time in its starting folder counts toward the repo it worked in', SYNC, async ($, on) => {
+  const clock = mock.clock(on, { now: T0 + 60 * MIN })
+  const w = world(on, clock)
+  w.session.root = '/work/notes'
+  const gh = fakeGithub(on)
+  gh.files.set('sessions/2026-10/thread1.json', {
+    sha: 't1',
+    text: JSON.stringify({
+      sessionId: 'thread1',
+      segments: [
+        { root: '/home/user', start: T0, end: T0 + 10 * MIN },
+        { root: '/home/user/acme-site', start: T0 + 10 * MIN, end: T0 + 15 * MIN, remote: 'candiddan/acme-site' },
+        { root: '/home/user', start: T0 + 20 * MIN, end: T0 + 30 * MIN },
+      ],
+    }),
+  })
+  await start($)
+  const out = await time($, 'today')
+  expect(out).toMatch(/acme-site\s+25m/)
+  expect(out).not.toMatch(/user/)
+})
+
+test('a cloud thread across several repos of one owner counts its starting folder under that owner', SYNC, async ($, on) => {
+  const clock = mock.clock(on, { now: T0 + 60 * MIN })
+  const w = world(on, clock)
+  w.session.root = '/work/notes'
+  const gh = fakeGithub(on)
+  gh.files.set('sessions/2026-10/thread1.json', {
+    sha: 't1',
+    text: JSON.stringify({
+      sessionId: 'thread1',
+      segments: [
+        { root: '/home/user', start: T0, end: T0 + 10 * MIN },
+        { root: '/home/user/core', start: T0 + 10 * MIN, end: T0 + 15 * MIN, remote: 'simmer-eats/core' },
+        { root: '/home/user/web', start: T0 + 15 * MIN, end: T0 + 20 * MIN, remote: 'simmer-eats/web' },
+      ],
+    }),
+  })
+  gh.files.set('sessions/2026-10/other.json', {
+    sha: 'o1',
+    text: JSON.stringify({ sessionId: 'other', segments: [{ root: '/home/user', start: T0 + 30 * MIN, end: T0 + 40 * MIN }] }),
+  })
+  await start($)
+  const out = await time($, 'today')
+  expect(out).toMatch(/simmer-eats repos \(cloud\)\s+10m/)
+  expect(out).toMatch(/core\s+5m/)
+  expect(out).toMatch(/web\s+5m/)
+  // A session that never went into a repo stays with its folder.
+  expect(out).toMatch(/user\s+10m/)
+})
+
+test('a project thread\'s note is the person\'s message inside the wake, and a task notice is none', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  const w = world(on, clock)
+  await start($)
+  const wake = '<wake reason="mention">\n<thread ts="a">\n<message trigger="true" from="human" id="m1">can you &#39;fix&#39; sync?</message>\n</thread>\n</wake>'
+  await $.prompt.submit({ text: wake } as never)
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>x</task-id>\n</task-notification>' } as never)
+  await clock.advance(0)
+  const log = JSON.parse(w.files.get(`${DIR}/s1.json`)!.text)
+  expect(log.segments[0].notes).toEqual([{ at: T0, text: "can you 'fix' sync?" }])
+})
+
 test('the description prompt keeps figures and opinions out', async ($, on) => {
   const clock = mock.clock(on, { now: T0 })
   const w = world(on, clock)
